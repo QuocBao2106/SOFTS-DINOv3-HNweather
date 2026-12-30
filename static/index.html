@@ -226,7 +226,7 @@ main>section.active{display:block}
       <div>
         <div class="card-top"><div><div class="label-sm">Điều kiện hiện tại</div><div class="muted-sm" id="currentUpdated">Đang lấy dữ liệu thời tiết…</div></div><div class="weather-icon" id="currentIcon">🌤️</div></div>
         <div class="current-temp" id="currentTemp">—<small>°C</small></div>
-        <div class="current-condition" id="currentCondition">Đang kết nối Open-Meteo</div>
+        <div class="current-condition" id="currentCondition">Đang kết nối Visual Crossing Weather API</div>
         <div class="current-place">Hà Nội, Việt Nam</div>
       </div>
       <div><div class="divider"></div><div class="current-details">
@@ -263,7 +263,7 @@ main>section.active{display:block}
 </section>
 <section id="view-data" data-section="data">
 <div class="container"><div class="section-head"><div><h2>Nguồn dữ liệu</h2></div></div>
-<div class="source-grid"><div class="source-card"><div class="source-icon">🌐</div><strong>Thời tiết hiện tại</strong><p>Open-Meteo cung cấp điều kiện hiện tại và dự báo 5 ngày.</p></div><div class="source-card"><div class="source-icon">🧠</div><strong>Dự báo AI · SOFTS</strong><p>Nhận 168 giờ dữ liệu và dự báo đồng thời 5 biến cho 24 giờ kế tiếp.</p></div><div class="source-card"><div class="source-icon">📚</div><strong>Dữ liệu huấn luyện</strong><p>ERA5 đến cuối năm 2025, tại điểm lưới gần Hà Nội.</p></div></div>
+<div class="source-grid"><div class="source-card"><div class="source-icon">🌐</div><strong>Thời tiết hiện tại</strong><p>Visual Crossing Weather API cung cấp điều kiện hiện tại và dự báo 5 ngày.</p></div><div class="source-card"><div class="source-icon">🧠</div><strong>Dự báo AI · SOFTS</strong><p>Nhận 168 giờ dữ liệu và dự báo đồng thời 5 biến cho 24 giờ kế tiếp.</p></div><div class="source-card"><div class="source-icon">📚</div><strong>Dữ liệu huấn luyện</strong><p>ERA5 đến cuối năm 2025, tại điểm lưới gần Hà Nội.</p></div></div>
 <div class="notice" id="dataStatus">Đang kiểm tra kết nối…</div></div>
 </section>
 </main>
@@ -297,7 +297,7 @@ main>section.active{display:block}
     if (!d || !d.stale) return '';
     const cachedAt = d.cached_at ? dateText(d.cached_at,{hour:'2-digit',minute:'2-digit',day:'2-digit',month:'short',year:'numeric'}) : 'không rõ';
     const reason = d.stale_reason ? ` (${d.stale_reason})` : '';
-    return `Đang hiển thị dữ liệu lưu tạm từ ${cachedAt} do nguồn Open-Meteo tạm thời bị gián đoạn${reason}.`;
+    return `Đang hiển thị dữ liệu lưu tạm từ ${cachedAt} do nguồn Visual Crossing Weather API tạm thời bị gián đoạn${reason}.`;
   }
   const fmt = (value, digits=1) => value === null || value === undefined || !Number.isFinite(Number(value)) ? '—' : Number(value).toFixed(digits);
   const dateText = (value, options={day:'2-digit',month:'short'}) => {
@@ -446,7 +446,7 @@ main>section.active{display:block}
         renderCurrent(await api('/api/weather/current'));
       } catch (e) {
         const msg = e.status === 429
-          ? formatProviderError('Nguồn Open-Meteo đang giới hạn tần suất: ', e)
+          ? formatProviderError('Nguồn Visual Crossing Weather API đang giới hạn tần suất: ', e)
           : formatProviderError('Không lấy được thời tiết hiện tại: ', e) + ' · Kiểm tra backend hoặc kết nối mạng.';
         setNotice('overviewNotice', msg, 'error');
       } finally {
@@ -464,7 +464,7 @@ main>section.active{display:block}
       } catch (e) {
         $('dailyGrid').innerHTML='<div class="panel">Không tải được dữ liệu dự báo nhiều ngày.</div>';
         const msg = e.status === 429
-          ? formatProviderError('Nguồn Open-Meteo đang giới hạn tần suất: ', e)
+          ? formatProviderError('Nguồn Visual Crossing Weather API đang giới hạn tần suất: ', e)
           : formatProviderError('Không lấy được dự báo nhiều ngày: ', e);
         setNotice('dailyNotice', msg, 'error');
       } finally {
@@ -491,10 +491,10 @@ main>section.active{display:block}
           $('overviewInsightTitle').textContent='Chưa tạo được dự báo AI';
           $('predictionHeadline').textContent='Model chưa sẵn sàng';
         } else {
-          $('overviewModelPill').textContent = e.status === 429 ? 'Open-Meteo giới hạn (429)' : 'Lỗi nguồn dữ liệu';
+          $('overviewModelPill').textContent = e.status === 429 ? 'Visual Crossing giới hạn (429)' : 'Lỗi nguồn dữ liệu';
           $('overviewModelPill').className='pill orange';
-          $('overviewInsightTitle').textContent='Tạm chưa lấy được dữ liệu Open-Meteo';
-          $('predictionHeadline').textContent = e.status === 429 ? 'Nguồn Open-Meteo đang giới hạn tần suất' : 'Lỗi lấy dữ liệu đầu vào';
+          $('overviewInsightTitle').textContent='Tạm chưa lấy được dữ liệu Visual Crossing';
+          $('predictionHeadline').textContent = e.status === 429 ? 'Nguồn Visual Crossing Weather API đang giới hạn tần suất' : 'Lỗi lấy dữ liệu đầu vào';
         }
         $('overviewInsight').textContent=msg;
         $('predictionText').textContent=msg;
