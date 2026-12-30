@@ -278,8 +278,27 @@ main>section.active{display:block}
     wind_speed_10m: {name:'Tốc độ gió', unit:'km/h', color:'#159b72'},
     cloud_cover: {name:'Độ che phủ mây', unit:'%', color:'#8067c7'}
   };
-  const state = {current:null, daily:[], prediction:null, feature:'temperature_2m', status:null, metrics:null};
+  const state = {current:null, daily:[], prediction:null, feature:'temperature_2m', status:null, metrics:null, dailyLoaded:false, activeView:'overview'};
+  const inFlight = {current:null, daily:null, prediction:null, all:null};
+  let initialized = false;
   const $ = id => document.getElementById(id);
+  function setBusy(id, busy) {
+    const el = $(id);
+    if (!el) return;
+    el.disabled = Boolean(busy);
+    el.setAttribute('aria-busy', String(Boolean(busy)));
+  }
+  function syncRefreshButtons() {
+    setBusy('refreshAll', Boolean(inFlight.all));
+    setBusy('refreshPrediction', Boolean(inFlight.all || inFlight.prediction));
+    setBusy('refreshDaily', Boolean(inFlight.all || inFlight.daily));
+  }
+  function staleMessage(d) {
+    if (!d || !d.stale) return '';
+    const cachedAt = d.cached_at ? dateText(d.cached_at,{hour:'2-digit',minute:'2-digit',day:'2-digit',month:'short',year:'numeric'}) : 'không rõ';
+    const reason = d.stale_reason ? ` (${d.stale_reason})` : '';
+    return `Đang hiển thị dữ liệu lưu tạm từ ${cachedAt} do nguồn Open-Meteo tạm thời bị gián đoạn${reason}.`;
+  }
   const fmt = (value, digits=1) => value === null || value === undefined || !Number.isFinite(Number(value)) ? '—' : Number(value).toFixed(digits);
   const dateText = (value, options={day:'2-digit',month:'short'}) => {
     if (!value) return '—';
@@ -304,7 +323,20 @@ main>section.active{display:block}
     const response = await fetch(path, {headers:{'Accept':'application/json'}});
     let data;
     try { data = await response.json(); } catch { data = {}; }
-    if (!response.ok) throw new Error(data.detail || `API lỗi (${response.status})`);
+    if (!response.ok) {
+      const detail = data?.detail;
+      const message = (detail && typeof detail === 'object')
+        ? (detail.message || detail.code || `API lỗi (${response.status})`)
+        : (detail || `API lỗi (${response.status})`);
+      const err = new Error(message);
+      err.status = response.status;
+      err.detail = detail;
+      const headerRetry = response.headers && typeof response.headers.get === 'function'
+        ? response.headers.get('Retry-After')
+        : null;
+      err.retryAfter = headerRetry || (detail && typeof detail === 'object' ? detail.retry_after_seconds : null) || null;
+      throw err;
+    }
     return data;
   }
   function setNotice(id, message, type='') {
@@ -313,11 +345,13 @@ main>section.active{display:block}
     el.hidden=false;el.className='notice'+(type?' '+type:'');el.textContent=message;
   }
   function setView(name) {
+    state.activeView = name;
     document.querySelectorAll('[data-section]').forEach(s => s.classList.toggle('active', s.dataset.section === name));
     document.querySelectorAll('[data-view]').forEach(b => b.classList.toggle('active', b.dataset.view === name));
     $('topbar').classList.remove('open');$('mobileMenu').setAttribute('aria-expanded','false');
     try { history.replaceState(null,'','#'+name); } catch(e) {}
     if(name==='hourly') drawChart();
+    if(initialized && name==='daily' && !state.dailyLoaded) loadDaily();
   }
   document.querySelectorAll('[data-view]').forEach(b=>b.addEventListener('click',()=>setView(b.dataset.view)));
   document.querySelectorAll('[data-jump]').forEach(b=>b.addEventListener('click',()=>setView(b.dataset.jump)));
@@ -338,7 +372,7 @@ main>section.active{display:block}
     $('overviewHumidity').textContent=`${fmt(d.relative_humidity_2m,0)}%`;
     $('overviewWind').textContent=`${fmt(d.wind_speed_10m,1)} km/h`;
     $('overviewRain').textContent=`${fmt(d.precipitation,1)} mm`;
-    setNotice('overviewNotice','');
+    setNotice('overviewNotice', staleMessage(d));
   }
   function renderDaily(d) {
     state.daily=d.daily||[];
@@ -353,12 +387,16 @@ main>section.active{display:block}
       grid.appendChild(card);
     });
     if(!state.daily.length) grid.innerHTML='<div class="panel">Chưa có dữ liệu dự báo nhiều ngày.</div>';
-    setNotice('dailyNotice','');
+    setNotice('dailyNotice', staleMessage(d));
   }
   function renderPrediction(d) {
     state.prediction=d;
     $('lastInputPill').textContent=`Đầu vào đến ${dateText(d.last_input_time,{hour:'2-digit',minute:'2-digit',day:'2-digit',month:'short'})}`;
-    $('overviewModelPill').textContent='SOFTS · sẵn sàng';$('overviewModelPill').className='pill green';
+    if (d.stale) {
+      $('overviewModelPill').textContent='SOFTS · dữ liệu tạm';$('overviewModelPill').className='pill orange';
+    } else {
+      $('overviewModelPill').textContent='SOFTS · sẵn sàng';$('overviewModelPill').className='pill green';
+    }
     $('overviewInsightTitle').textContent='SOFTS · Dự báo 24 giờ';
     $('overviewInsight').textContent=`${d.forecast_hours} mốc dự báo · dữ liệu đầu vào đến ${dateText(d.last_input_time,{hour:'2-digit',minute:'2-digit'})}.`;
     const strip=$('overviewHourlyStrip');
@@ -368,7 +406,9 @@ main>section.active{display:block}
     $('predictionStarts').textContent=dateText(d.forecast?.[0]?.time,{hour:'2-digit',minute:'2-digit',day:'2-digit',month:'short',year:'numeric'});
     $('inputEnds').textContent=dateText(d.last_input_time,{hour:'2-digit',minute:'2-digit',day:'2-digit',month:'short',year:'numeric'});
     $('predictionCaveat').textContent='Dự báo thử nghiệm · không thay thế cảnh báo chính thức.';
-    setNotice('predictionNotice','');setNotice('overviewAiNotice','');
+    const predStale = staleMessage(d);
+    setNotice('predictionNotice', predStale);
+    setNotice('overviewAiNotice', predStale);
     drawChart();
   }
   function drawChart() {
@@ -392,15 +432,139 @@ main>section.active{display:block}
   document.querySelectorAll('[data-feature]').forEach(b=>b.addEventListener('click',()=>{state.feature=b.dataset.feature;document.querySelectorAll('[data-feature]').forEach(x=>x.classList.toggle('active',x===b));drawChart();}));
   async function loadStatus(){
     try{const s=await api('/api/status');state.status=s;$('serviceState').textContent=s.model_loaded?'AI sẵn sàng':'Đang cập nhật';$('liveDot').style.background=s.model_loaded?'#159a70':'#df9a32';$('modelLoadedPill').textContent=s.model_loaded?'SOFTS đã nạp':'Thiếu model';$('modelLoadedPill').className='pill '+(s.model_loaded?'green':'orange');$('deploymentInfo').textContent=s.model_loaded?`SOFTS đã nạp trên ${s.device} · dữ liệu huấn luyện đến ${s.training_data_end}.`:`Mô hình chưa sẵn sàng: ${s.model_error||'thiếu tệp mô hình'}.`;$('footerApi').textContent=s.model_loaded?'API: connected · SOFTS loaded':'API: connected · model pending';$('dataStatus').textContent=`Kết nối API: thành công · SOFTS ${s.model_loaded?'sẵn sàng':'chưa sẵn sàng'} · Nguồn thời tiết: ${s.weather_source}.`;}catch(e){$('serviceState').textContent='API chưa kết nối';$('liveDot').style.background='#c04e40';$('modelLoadedPill').textContent='API chưa kết nối';$('modelLoadedPill').className='pill orange';$('deploymentInfo').textContent='Chưa kết nối được backend API: '+e.message;$('footerApi').textContent='API: offline';$('dataStatus').textContent='Chưa kết nối được API: '+e.message;}}
-  async function loadCurrent(){try{renderCurrent(await api('/api/weather/current'));}catch(e){setNotice('overviewNotice','Không lấy được thời tiết hiện tại: '+e.message+' · Kiểm tra backend hoặc kết nối mạng.','error');}}
-  async function loadDaily(){try{renderDaily(await api('/api/weather/daily'));}catch(e){$('dailyGrid').innerHTML='<div class="panel">Không tải được dữ liệu dự báo nhiều ngày.</div>';setNotice('dailyNotice','Không lấy được dự báo nhiều ngày: '+e.message,'error');}}
-  async function loadPrediction(){try{renderPrediction(await api('/api/forecast/ai'));}catch(e){$('overviewModelPill').textContent='Model chưa sẵn sàng';$('overviewModelPill').className='pill orange';$('overviewInsightTitle').textContent='Chưa tạo được dự báo AI';$('overviewInsight').textContent=e.message;$('predictionHeadline').textContent='Model chưa sẵn sàng';$('predictionText').textContent=e.message;setNotice('overviewAiNotice',e.message,'error');setNotice('predictionNotice',e.message,'error');}}
+  function formatProviderError(prefix, e) {
+    let msg = prefix + e.message;
+    if (e.retryAfter && !String(e.message || '').includes('giây')) {
+      msg += ` · Thử lại sau khoảng ${e.retryAfter} giây.`;
+    }
+    return msg;
+  }
+  function loadCurrent(){
+    if (inFlight.current) return inFlight.current;
+    inFlight.current = (async () => {
+      try {
+        renderCurrent(await api('/api/weather/current'));
+      } catch (e) {
+        const msg = e.status === 429
+          ? formatProviderError('Nguồn Open-Meteo đang giới hạn tần suất: ', e)
+          : formatProviderError('Không lấy được thời tiết hiện tại: ', e) + ' · Kiểm tra backend hoặc kết nối mạng.';
+        setNotice('overviewNotice', msg, 'error');
+      } finally {
+        inFlight.current = null;
+      }
+    })();
+    return inFlight.current;
+  }
+  function loadDaily(){
+    if (inFlight.daily) return inFlight.daily;
+    const task = (async () => {
+      try {
+        renderDaily(await api('/api/weather/daily'));
+        state.dailyLoaded = true;
+      } catch (e) {
+        $('dailyGrid').innerHTML='<div class="panel">Không tải được dữ liệu dự báo nhiều ngày.</div>';
+        const msg = e.status === 429
+          ? formatProviderError('Nguồn Open-Meteo đang giới hạn tần suất: ', e)
+          : formatProviderError('Không lấy được dự báo nhiều ngày: ', e);
+        setNotice('dailyNotice', msg, 'error');
+      } finally {
+        inFlight.daily = null;
+        syncRefreshButtons();
+      }
+    })();
+    inFlight.daily = task;
+    syncRefreshButtons();
+    return task;
+  }
+  function loadPrediction(){
+    if (inFlight.prediction) return inFlight.prediction;
+    const task = (async () => {
+      try {
+        renderPrediction(await api('/api/forecast/ai'));
+      } catch (e) {
+        const isModelUnavailable = e.status === 503 || (state.status && state.status.model_loaded === false && e.status !== 429 && e.status !== 502 && e.status !== 504);
+        const msg = (e.retryAfter && !String(e.message || '').includes('giây'))
+          ? `${e.message} (thử lại sau khoảng ${e.retryAfter} giây)`
+          : e.message;
+        if (isModelUnavailable) {
+          $('overviewModelPill').textContent='Model chưa sẵn sàng';$('overviewModelPill').className='pill orange';
+          $('overviewInsightTitle').textContent='Chưa tạo được dự báo AI';
+          $('predictionHeadline').textContent='Model chưa sẵn sàng';
+        } else {
+          $('overviewModelPill').textContent = e.status === 429 ? 'Open-Meteo giới hạn (429)' : 'Lỗi nguồn dữ liệu';
+          $('overviewModelPill').className='pill orange';
+          $('overviewInsightTitle').textContent='Tạm chưa lấy được dữ liệu Open-Meteo';
+          $('predictionHeadline').textContent = e.status === 429 ? 'Nguồn Open-Meteo đang giới hạn tần suất' : 'Lỗi lấy dữ liệu đầu vào';
+        }
+        $('overviewInsight').textContent=msg;
+        $('predictionText').textContent=msg;
+        setNotice('overviewAiNotice',msg,'error');
+        setNotice('predictionNotice',msg,'error');
+      } finally {
+        inFlight.prediction = null;
+        syncRefreshButtons();
+      }
+    })();
+    inFlight.prediction = task;
+    syncRefreshButtons();
+    return task;
+  }
   async function loadMetrics(){try{const d=await api('/api/forecast/metrics');$('metricsBody').innerHTML=d.metrics.map(m=>`<tr><td><strong>${m.label}</strong><br><span style="font-size:9px;color:#8195a6">${m.unit}</span></td><td>${Number(m.mae).toFixed(4)}</td><td>${Number(m.rmse).toFixed(4)}</td></tr>`).join('');$('metricsWarning').textContent='Sai số đo trên tập kiểm tra ERA5; không đảm bảo độ chính xác tương tự với mọi dự báo trực tiếp.';const dino=[{label:'Nhiệt độ',softs:1.3154,dino:2.3762},{label:'Độ ẩm',softs:5.5028,dino:8.9375},{label:'Lượng mưa',softs:.2441,dino:.2690},{label:'Tốc độ gió',softs:2.3621,dino:2.7105},{label:'Độ che phủ mây',softs:18.2652,dino:23.6597}];$('comparisonBars').innerHTML=dino.map(m=>{const max=Math.max(m.softs,m.dino);return `<div class="metric-bar"><div class="name">${m.label}</div><div style="display:grid;gap:5px"><div class="track"><div class="fill softs" style="width:${m.softs/max*100}%"></div></div><div class="track"><div class="fill dino" style="width:${m.dino/max*100}%"></div></div></div><div class="num">${m.softs.toFixed(2)} / ${m.dino.toFixed(2)}</div></div>`}).join('');}catch(e){$('metricsWarning').textContent='Không tải được chỉ số: '+e.message;}}
-  async function refreshAll(){await Promise.all([loadStatus(),loadCurrent(),loadDaily(),loadPrediction(),loadMetrics()]);}
-  $('refreshAll').addEventListener('click',refreshAll);$('refreshPrediction').addEventListener('click',loadPrediction);$('refreshDaily').addEventListener('click',loadDaily);
+  function refreshAll(){
+    if (inFlight.all) return inFlight.all;
+    const task = (async () => {
+      try {
+        const localPromise = Promise.all([loadStatus(), loadMetrics()]);
+        await loadCurrent();
+        await loadPrediction();
+        if (state.dailyLoaded || state.activeView === 'daily') {
+          await loadDaily();
+        }
+        await localPromise;
+      } finally {
+        inFlight.all = null;
+        syncRefreshButtons();
+      }
+    })();
+    inFlight.all = task;
+    syncRefreshButtons();
+    return task;
+  }
+  async function initialLoad(view){
+    if (inFlight.all) return inFlight.all;
+    const task = (async () => {
+      try {
+        const localPromise = Promise.all([loadStatus(), loadMetrics()]);
+        if (view === 'daily') {
+          await loadDaily();
+          await loadCurrent();
+          await loadPrediction();
+        } else if (view === 'hourly') {
+          await loadPrediction();
+          await loadCurrent();
+        } else {
+          await loadCurrent();
+          await loadPrediction();
+        }
+        await localPromise;
+      } finally {
+        inFlight.all = null;
+        syncRefreshButtons();
+      }
+    })();
+    inFlight.all = task;
+    syncRefreshButtons();
+    return task;
+  }
+  $('refreshAll').addEventListener('click',refreshAll);
+  $('refreshPrediction').addEventListener('click',()=>{ if(!inFlight.all) loadPrediction(); });
+  $('refreshDaily').addEventListener('click',()=>{ if(!inFlight.all) loadDaily(); });
   window.addEventListener('resize',drawChart);
-  const initial=location.hash.replace('#','');setView(['overview','hourly','daily','model','data'].includes(initial)?initial:'overview');
-  refreshAll();
+  const initial=location.hash.replace('#','');
+  const initialView=['overview','hourly','daily','model','data'].includes(initial)?initial:'overview';
+  setView(initialView);
+  initialized = true;
+  initialLoad(initialView);
 })();
 </script>
 </body>

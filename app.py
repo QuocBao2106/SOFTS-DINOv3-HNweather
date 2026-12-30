@@ -1,10 +1,13 @@
 from __future__ import annotations
 
+import email.utils
 import json
+import math
 import os
+import random
 import threading
 import time
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -37,6 +40,28 @@ LONGITUDE = float(os.getenv("WEATHER_LONGITUDE", "105.8342"))
 TIMEZONE = "Asia/Ho_Chi_Minh"
 DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
+OPEN_METEO_MIN_INTERVAL_SECONDS = float(os.getenv("OPEN_METEO_MIN_INTERVAL_SECONDS", "0.35"))
+OPEN_METEO_CONCURRENCY_MAX_RETRIES = int(os.getenv("OPEN_METEO_CONCURRENCY_MAX_RETRIES", "2"))
+OPEN_METEO_BACKOFF_BASE_SECONDS = float(os.getenv("OPEN_METEO_BACKOFF_BASE_SECONDS", "0.8"))
+OPEN_METEO_BACKOFF_MAX_SECONDS = float(os.getenv("OPEN_METEO_BACKOFF_MAX_SECONDS", "4.0"))
+OPEN_METEO_QUOTA_DEFAULT_COOLDOWN_SECONDS = float(
+    os.getenv("OPEN_METEO_QUOTA_DEFAULT_COOLDOWN_SECONDS", "60.0")
+)
+OPEN_METEO_UNKNOWN_429_COOLDOWN_SECONDS = float(
+    os.getenv("OPEN_METEO_UNKNOWN_429_COOLDOWN_SECONDS", "30.0")
+)
+OPEN_METEO_CONCURRENCY_EXHAUSTED_COOLDOWN_SECONDS = float(
+    os.getenv("OPEN_METEO_CONCURRENCY_EXHAUSTED_COOLDOWN_SECONDS", "15.0")
+)
+OPEN_METEO_CONCURRENCY_EXHAUSTED_COOLDOWN_MAX_SECONDS = 30.0
+OPEN_METEO_MAX_INLINE_RETRY_AFTER_SECONDS = float(
+    os.getenv("OPEN_METEO_MAX_INLINE_RETRY_AFTER_SECONDS", "5.0")
+)
+CURRENT_CACHE_TTL_SECONDS = int(os.getenv("CURRENT_CACHE_TTL_SECONDS", "600"))
+DAILY_CACHE_TTL_SECONDS = int(os.getenv("DAILY_CACHE_TTL_SECONDS", "1800"))
+AI_FORECAST_CACHE_TTL_SECONDS = int(os.getenv("AI_FORECAST_CACHE_TTL_SECONDS", "1800"))
+MAX_STALE_SECONDS = int(os.getenv("MAX_STALE_SECONDS", "21600"))
+
 DEFAULT_FEATURES = [
     "temperature_2m",
     "relative_humidity_2m",
@@ -64,20 +89,78 @@ _scaler = None
 _config: dict[str, Any] = {}
 _model_error: str | None = None
 _model_lock = threading.Lock()
-_cache: dict[str, tuple[float, Any]] = {}
+_cache: dict[str, tuple[float, float, Any]] = {}
 _cache_lock = threading.Lock()
+_key_locks: dict[str, threading.Lock] = {}
+_open_meteo_lock = threading.Lock()
+_open_meteo_state_lock = threading.Lock()
+_open_meteo_session = requests.Session()
+_last_open_meteo_request_at = 0.0
+_open_meteo_cooldown_until = 0.0
+_open_meteo_cooldown_detail: dict[str, Any] = {}
 
 
-def _cached(key: str, ttl_seconds: int, producer):
+def _get_key_lock(key: str) -> threading.Lock:
+    with _cache_lock:
+        lock = _key_locks.get(key)
+        if lock is None:
+            lock = threading.Lock()
+            _key_locks[key] = lock
+        return lock
+
+
+def _error_reason_text(detail: Any) -> str:
+    if isinstance(detail, dict):
+        return str(detail.get("message") or detail.get("code") or detail)
+    return str(detail)
+
+
+def _cached(
+    key: str,
+    ttl_seconds: int,
+    producer,
+    max_stale_seconds: int | None = None,
+):
     now = time.time()
     with _cache_lock:
         item = _cache.get(key)
         if item and item[0] > now:
-            return item[1]
-    value = producer()
-    with _cache_lock:
-        _cache[key] = (now + ttl_seconds, value)
-    return value
+            return item[2]
+
+    key_lock = _get_key_lock(key)
+    with key_lock:
+        now = time.time()
+        with _cache_lock:
+            item = _cache.get(key)
+            if item and item[0] > now:
+                return item[2]
+
+        try:
+            value = producer()
+        except HTTPException as exc:
+            if exc.status_code in (429, 502, 504):
+                with _cache_lock:
+                    stale_item = _cache.get(key)
+                stale_limit = MAX_STALE_SECONDS if max_stale_seconds is None else max_stale_seconds
+                check_now = time.time()
+                if (
+                    stale_item is not None
+                    and (check_now - stale_item[1]) <= stale_limit
+                    and isinstance(stale_item[2], dict)
+                ):
+                    fallback = dict(stale_item[2])
+                    fallback["stale"] = True
+                    fallback["stale_reason"] = _error_reason_text(exc.detail)
+                    fallback["cached_at"] = datetime.fromtimestamp(
+                        stale_item[1], ZoneInfo(TIMEZONE)
+                    ).isoformat(timespec="seconds")
+                    return fallback
+            raise
+
+        fetched_at = time.time()
+        with _cache_lock:
+            _cache[key] = (fetched_at + ttl_seconds, fetched_at, value)
+        return value
 
 
 def _load_model() -> None:
@@ -179,21 +262,281 @@ def status():
     }
 
 
-def _open_meteo(params: dict[str, Any]) -> dict[str, Any]:
+def _parse_retry_after(value: str | None) -> float | None:
+    if not value:
+        return None
+    raw = str(value).strip()
+    if not raw:
+        return None
     try:
-        response = requests.get(OPEN_METEO_URL, params=params, timeout=20)
-        response.raise_for_status()
-        payload = response.json()
-    except requests.RequestException as exc:
-        raise HTTPException(
-            status_code=502,
-            detail=f"Không lấy được dữ liệu từ Open-Meteo: {exc}",
-        ) from exc
-    except ValueError as exc:
-        raise HTTPException(status_code=502, detail="Open-Meteo trả về JSON không hợp lệ.") from exc
-    if "error" in payload and payload.get("error"):
-        raise HTTPException(status_code=502, detail=payload.get("reason", "Open-Meteo API error"))
-    return payload
+        return max(0.0, float(raw))
+    except ValueError:
+        pass
+    try:
+        dt = email.utils.parsedate_to_datetime(raw)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return max(0.0, (dt - datetime.now(timezone.utc)).total_seconds())
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+
+def _extract_ratelimit_headers(headers: Any) -> dict[str, str]:
+    extracted: dict[str, str] = {}
+    if not headers:
+        return extracted
+    for name, val in headers.items():
+        low = str(name).lower()
+        if low.startswith("x-ratelimit-") or low == "retry-after":
+            extracted[low] = str(val)
+    return extracted
+
+
+def _parse_ratelimit_reset_seconds(ratelimit_headers: dict[str, str]) -> float | None:
+    reset_after = ratelimit_headers.get("x-ratelimit-reset-after")
+    if reset_after is not None:
+        try:
+            return max(0.0, float(reset_after))
+        except ValueError:
+            pass
+    reset_val = ratelimit_headers.get("x-ratelimit-reset")
+    if reset_val is not None:
+        try:
+            num = float(reset_val)
+            if num > 1_000_000_000:
+                return max(0.0, num - time.time())
+            return max(0.0, num)
+        except ValueError:
+            pass
+    return None
+
+
+def _classify_429(
+    reason: str,
+    retry_after: float | None,
+    ratelimit_headers: dict[str, str],
+) -> str:
+    low = (reason or "").lower()
+    concurrency_tokens = ("concurrent", "concurrency", "simultaneous", "burst", "in-flight")
+    quota_tokens = (
+        "daily",
+        "hourly",
+        "minutely",
+        "monthly",
+        "quota",
+        "api request limit",
+        "limit exceeded",
+        "per minute",
+        "per hour",
+        "per day",
+    )
+    remaining_zero = any(
+        k.startswith("x-ratelimit-remaining") and str(v).strip() == "0"
+        for k, v in ratelimit_headers.items()
+    )
+    has_concurrency = any(tok in low for tok in concurrency_tokens)
+    has_quota = any(tok in low for tok in quota_tokens)
+
+    if has_quota or remaining_zero:
+        return "quota"
+    if has_concurrency:
+        return "concurrency"
+    return "unknown"
+
+
+def _build_rate_limit_exception(
+    kind: str,
+    reason: str,
+    retry_after: float | None,
+    ratelimit_headers: dict[str, str],
+) -> HTTPException:
+    retry_after_int = int(math.ceil(retry_after)) if retry_after is not None else None
+    if kind == "quota":
+        base_msg = "Open-Meteo đang giới hạn quota (HTTP 429)."
+    elif kind == "concurrency":
+        base_msg = "Open-Meteo đang giới hạn request đồng thời (HTTP 429)."
+    else:
+        base_msg = "Open-Meteo đang giới hạn tần suất (HTTP 429)."
+
+    if reason and reason not in base_msg:
+        message = f"{base_msg} Lý do: {reason}"
+    else:
+        message = base_msg
+    if retry_after_int is not None and retry_after_int > 0:
+        message = f"{message} Vui lòng thử lại sau khoảng {retry_after_int} giây."
+
+    detail: dict[str, Any] = {
+        "code": "open_meteo_rate_limited",
+        "kind": kind,
+        "provider": "Open-Meteo",
+        "message": message,
+        "retry_after_seconds": retry_after_int,
+        "rate_limit": ratelimit_headers,
+    }
+    headers = (
+        {"Retry-After": str(retry_after_int)}
+        if retry_after_int is not None and retry_after_int > 0
+        else None
+    )
+    return HTTPException(status_code=429, detail=detail, headers=headers)
+
+
+def _raise_if_open_meteo_cooldown() -> None:
+    with _open_meteo_state_lock:
+        now_mono = time.monotonic()
+        if now_mono < _open_meteo_cooldown_until:
+            remaining = _open_meteo_cooldown_until - now_mono
+            cooldown_reason = _open_meteo_cooldown_detail.get(
+                "reason",
+                "Đang trong thời gian cooldown do giới hạn tần suất.",
+            )
+            cooldown_headers = dict(_open_meteo_cooldown_detail.get("rate_limit", {}))
+            cooldown_kind = _open_meteo_cooldown_detail.get("kind", "quota")
+            raise _build_rate_limit_exception(
+                cooldown_kind,
+                cooldown_reason,
+                remaining,
+                cooldown_headers,
+            )
+
+
+def _open_meteo(params: dict[str, Any]) -> dict[str, Any]:
+    global _last_open_meteo_request_at, _open_meteo_cooldown_until, _open_meteo_cooldown_detail
+
+    max_retries = max(0, OPEN_METEO_CONCURRENCY_MAX_RETRIES)
+    for attempt in range(max_retries + 1):
+        _raise_if_open_meteo_cooldown()
+
+        # Serialize outbound Open-Meteo HTTP calls only; never sleep for backoff while holding this lock.
+        with _open_meteo_lock:
+            _raise_if_open_meteo_cooldown()
+            with _open_meteo_state_lock:
+                gap = OPEN_METEO_MIN_INTERVAL_SECONDS - (
+                    time.monotonic() - _last_open_meteo_request_at
+                )
+            if gap > 0:
+                time.sleep(gap)
+                _raise_if_open_meteo_cooldown()
+            try:
+                response = _open_meteo_session.get(OPEN_METEO_URL, params=params, timeout=20)
+            except requests.RequestException as exc:
+                raise HTTPException(
+                    status_code=502,
+                    detail=f"Không lấy được dữ liệu từ Open-Meteo: {exc}",
+                ) from exc
+            finally:
+                with _open_meteo_state_lock:
+                    _last_open_meteo_request_at = time.monotonic()
+
+        if response.status_code == 429:
+            retry_after = _parse_retry_after(response.headers.get("Retry-After"))
+            ratelimit_headers = _extract_ratelimit_headers(response.headers)
+            reason = ""
+            try:
+                err_payload = response.json()
+                if isinstance(err_payload, dict):
+                    reason = str(err_payload.get("reason") or "")
+            except ValueError:
+                reason = ""
+
+            kind = _classify_429(reason, retry_after, ratelimit_headers)
+            if kind != "concurrency":
+                # Conservative handling for both "quota" and "unknown" 429: do not auto-retry.
+                if retry_after is not None:
+                    cooldown_wait = retry_after
+                else:
+                    reset_sec = _parse_ratelimit_reset_seconds(ratelimit_headers)
+                    if reset_sec is not None:
+                        cooldown_wait = reset_sec
+                    elif kind == "quota":
+                        cooldown_wait = OPEN_METEO_QUOTA_DEFAULT_COOLDOWN_SECONDS
+                    else:
+                        cooldown_wait = OPEN_METEO_UNKNOWN_429_COOLDOWN_SECONDS
+                with _open_meteo_state_lock:
+                    _open_meteo_cooldown_until = max(
+                        _open_meteo_cooldown_until, time.monotonic() + cooldown_wait
+                    )
+                    _open_meteo_cooldown_detail = {
+                        "kind": kind,
+                        "reason": reason,
+                        "rate_limit": ratelimit_headers,
+                    }
+                raise _build_rate_limit_exception(kind, reason, cooldown_wait, ratelimit_headers)
+
+            # Concurrency 429 handling
+            if retry_after is not None:
+                if (
+                    attempt < max_retries
+                    and retry_after <= OPEN_METEO_MAX_INLINE_RETRY_AFTER_SECONDS
+                ):
+                    time.sleep(retry_after)
+                    continue
+                with _open_meteo_state_lock:
+                    _open_meteo_cooldown_until = max(
+                        _open_meteo_cooldown_until, time.monotonic() + retry_after
+                    )
+                    _open_meteo_cooldown_detail = {
+                        "kind": "concurrency",
+                        "reason": reason,
+                        "rate_limit": ratelimit_headers,
+                    }
+                raise _build_rate_limit_exception(
+                    "concurrency", reason, retry_after, ratelimit_headers
+                )
+
+            if attempt < max_retries:
+                base_delay = min(
+                    OPEN_METEO_BACKOFF_MAX_SECONDS,
+                    OPEN_METEO_BACKOFF_BASE_SECONDS * (2 ** attempt),
+                )
+                jitter = random.uniform(0.0, base_delay * 0.5)
+                time.sleep(base_delay + jitter)
+                continue
+
+            short_cooldown = max(
+                1.0,
+                min(
+                    OPEN_METEO_CONCURRENCY_EXHAUSTED_COOLDOWN_SECONDS,
+                    OPEN_METEO_CONCURRENCY_EXHAUSTED_COOLDOWN_MAX_SECONDS,
+                ),
+            )
+            exhausted_reason = reason or "Quá nhiều yêu cầu đồng thời tới Open-Meteo."
+            with _open_meteo_state_lock:
+                _open_meteo_cooldown_until = max(
+                    _open_meteo_cooldown_until, time.monotonic() + short_cooldown
+                )
+                _open_meteo_cooldown_detail = {
+                    "kind": "concurrency",
+                    "reason": exhausted_reason,
+                    "rate_limit": ratelimit_headers,
+                }
+            raise _build_rate_limit_exception(
+                "concurrency",
+                exhausted_reason,
+                short_cooldown,
+                ratelimit_headers,
+            )
+
+        try:
+            response.raise_for_status()
+            payload = response.json()
+        except requests.RequestException as exc:
+            raise HTTPException(
+                status_code=502,
+                detail=f"Không lấy được dữ liệu từ Open-Meteo: {exc}",
+            ) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=502, detail="Open-Meteo trả về JSON không hợp lệ.") from exc
+        if "error" in payload and payload.get("error"):
+            raise HTTPException(status_code=502, detail=payload.get("reason", "Open-Meteo API error"))
+        return payload
+
+    raise _build_rate_limit_exception(
+        "concurrency",
+        "Không thể hoàn tất yêu cầu tới Open-Meteo sau số lần thử lại tối đa.",
+        None,
+        {},
+    )
 
 
 def _base_params() -> dict[str, Any]:
@@ -236,7 +579,7 @@ def current_weather():
             "source": "Open-Meteo Forecast API",
             "note": "Điều kiện hiện tại do Open-Meteo cung cấp; không phải đầu ra SOFTS.",
         }
-    return _cached("current", 600, produce)
+    return _cached("current", CURRENT_CACHE_TTL_SECONDS, produce)
 
 
 @app.get("/api/weather/daily")
@@ -272,7 +615,7 @@ def daily_weather():
             "source": "Open-Meteo Forecast API",
             "note": "Dự báo nhiều ngày do Open-Meteo cung cấp, không phải SOFTS.",
         }
-    return _cached("daily", 900, produce)
+    return _cached("daily", DAILY_CACHE_TTL_SECONDS, produce)
 
 
 def _weather_code_text(code: int | None) -> str:
@@ -385,7 +728,7 @@ def ai_forecast():
                 "Không dùng thay thế cảnh báo khí tượng chính thức."
             ),
         }
-    return _cached("ai_forecast", 600, produce)
+    return _cached("ai_forecast", AI_FORECAST_CACHE_TTL_SECONDS, produce)
 
 
 @app.get("/api/forecast/metrics")
